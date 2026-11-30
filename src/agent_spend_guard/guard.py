@@ -261,6 +261,15 @@ class Run:
             if reserved is not None:
                 self.ledger.release(reserved)
 
+    def wrap(self, client: object, *, estimate_input_tokens: Callable[[dict], int] | None = None):
+        """A drop-in client whose `messages.create` is guarded by this run.
+
+        See `agent_spend_guard.wrap` for exactly what each call does.
+        """
+        from .wrap import GuardedClient
+
+        return GuardedClient(client, self, estimate_input_tokens=estimate_input_tokens)
+
     def require(self, model: str, estimated_input_tokens: int,
                 estimated_output_tokens: int) -> CallDecision:
         """`authorize`, but raises instead of returning a refusal."""

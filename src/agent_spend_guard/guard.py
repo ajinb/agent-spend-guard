@@ -15,6 +15,8 @@ the run throttles itself for no reason.
 
 from __future__ import annotations
 
+import math
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -45,6 +47,8 @@ class CallDecision:
     max_output_tokens: int = 0
     reservation_usd: float = 0.0
     estimated_usd: float = 0.0
+    #: Identifies the reservation so it can be settled or released exactly once.
+    reservation_id: str = ""
 
     @property
     def downgraded(self) -> bool:
@@ -64,9 +68,18 @@ class Run:
     clock: Callable[[], float]
     ledger: Ledger = field(default_factory=Ledger)
     _tier: Tier = Tier.FULL
+    #: Open reservations by id: authorised, not yet recorded or abandoned.
+    _open: dict[str, float] = field(default_factory=dict)
+    # Re-entrant: `require` calls `authorize` while already holding it.
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     def __post_init__(self) -> None:
         self.ledger.started_at = self.clock()
+
+    @property
+    def in_flight(self) -> int:
+        """Calls authorised but not yet recorded or abandoned."""
+        return len(self._open)
 
     # ---- state ----------------------------------------------------------------------
 
@@ -117,10 +130,22 @@ class Run:
         *,
         fanout: int = 1,
     ) -> CallDecision:
-        """Decide before the money is spent. This ordering is the whole point."""
+        """Decide before the money is spent. This ordering is the whole point.
+
+        Thread-safe: the ceiling check and the reservation happen under one lock,
+        so two threads cannot both read the same committed total and both be
+        admitted.
+        """
         if fanout < 1:
             raise ValueError("fanout must be at least 1")
+        with self._lock:
+            return self._authorize_locked(
+                model, estimated_input_tokens, estimated_output_tokens, fanout
+            )
 
+    def _authorize_locked(
+        self, model: str, estimated_input_tokens: int, estimated_output_tokens: int, fanout: int
+    ) -> CallDecision:
         tier, reason = self._assess()
         self._demote_to(tier)
         tier = self._tier
@@ -133,6 +158,16 @@ class Run:
 
         if not tier.may_act:
             return CallDecision(allowed=False, tier=tier, requested_model=model, reason=reason)
+
+        # The settled-call ceiling in `_assess` cannot see calls still in flight,
+        # so a burst of concurrent authorisations all passed it. Count them here.
+        # A refusal, not a demotion: an abandoned call frees its slot again.
+        if self.ledger.calls + len(self._open) >= self.budget.max_calls:
+            return CallDecision(
+                allowed=False, tier=tier, requested_model=model,
+                reason=(f"call ceiling reached ({self.budget.max_calls}, "
+                        f"{len(self._open)} in flight)"),
+            )
 
         served = self._downgrade(model, self.ladder.steps_down(tier))
         max_output = max(1, int(estimated_output_tokens * self.ladder.output_multiplier(tier)))
@@ -149,11 +184,29 @@ class Run:
                 estimated_usd=estimate,
             )
 
+        if not math.isfinite(estimate):
+            raise ValueError(f"estimate for {served!r} is not a finite amount: {estimate}")
+
+        reservation_id = uuid.uuid4().hex
+        self._open[reservation_id] = estimate
         self.ledger.reserve(estimate)
         return CallDecision(
             allowed=True, tier=tier, reason=reason, model=served, requested_model=model,
             max_output_tokens=max_output, reservation_usd=estimate, estimated_usd=estimate,
+            reservation_id=reservation_id,
         )
+
+    def _take_reservation(self, decision: CallDecision, verb: str) -> float | None:
+        """Remove and return this decision's open reservation, or None if already closed.
+
+        Each reservation closes exactly once. Settling or releasing the same
+        decision twice used to subtract its amount twice, which handed back
+        money still reserved by *other* in-flight calls and let later calls
+        through past the hard ceiling.
+        """
+        if not decision.reservation_id:
+            raise ValueError(f"cannot {verb} a decision that carries no reservation")
+        return self._open.pop(decision.reservation_id, None)
 
     def record(
         self, decision: CallDecision, input_tokens: int, output_tokens: int
@@ -164,13 +217,20 @@ class Run:
 
         price = self.prices.get(decision.model)
         actual = price.cost(input_tokens, output_tokens)
-        self.ledger.settle(
-            reserved=decision.reservation_usd, actual=actual, model=decision.model,
-            input_tokens=input_tokens, output_tokens=output_tokens,
-        )
+        with self._lock:
+            reserved = self._take_reservation(decision, "record")
+            if reserved is None:
+                raise ValueError(
+                    "this decision was already recorded or abandoned; "
+                    "each authorization settles exactly once"
+                )
+            self.ledger.settle(
+                reserved=reserved, actual=actual, model=decision.model,
+                input_tokens=input_tokens, output_tokens=output_tokens,
+            )
 
-        tier, _ = self._assess()
-        self._demote_to(tier)
+            tier, _ = self._assess()
+            self._demote_to(tier)
 
         self.sink.emit(build_span(
             operation="chat",
@@ -189,9 +249,17 @@ class Run:
         return round(actual, 6)
 
     def abandon(self, decision: CallDecision) -> None:
-        """Release a reservation for a call that never happened."""
-        if decision.allowed:
-            self.ledger.release(decision.reservation_usd)
+        """Release a reservation for a call that never happened.
+
+        Idempotent: abandoning twice, or after `record`, is a no-op rather than a
+        second release of money other calls are holding.
+        """
+        if not decision.allowed:
+            return
+        with self._lock:
+            reserved = self._take_reservation(decision, "abandon")
+            if reserved is not None:
+                self.ledger.release(reserved)
 
     def require(self, model: str, estimated_input_tokens: int,
                 estimated_output_tokens: int) -> CallDecision:

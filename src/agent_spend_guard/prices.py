@@ -11,6 +11,7 @@ negotiated rates before using any of this to make a money decision.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,6 +34,14 @@ class ModelPrice:
     output_usd_per_mtok: float
     as_of: str
     source: str
+
+    def __post_init__(self) -> None:
+        # A negative (or NaN) price in a hand-edited table turns every
+        # authorisation into a refund and walks straight through the ceiling.
+        for name in ("input_usd_per_mtok", "output_usd_per_mtok"):
+            value = getattr(self, name)
+            if not isinstance(value, int | float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{self.model}: {name} must be a finite, non-negative number")
 
     def cost(self, input_tokens: int, output_tokens: int) -> float:
         if input_tokens < 0 or output_tokens < 0:

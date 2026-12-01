@@ -96,6 +96,10 @@ cannot each read the same pre-burst total and all be admitted; `record` settles 
 reservation against actuals. If a call fails, use `run.abandon(decision)` — otherwise the
 reservation leaks and the run throttles itself for nothing.
 
+Each authorization closes exactly once: a second `record` raises, and `abandon` is idempotent,
+so a retry or cleanup path cannot release money another in-flight call is holding. Calls still
+in flight count against `max_calls`, and a `Run` is safe to share across threads.
+
 Prefer exceptions? `run.require(...)` raises `BudgetExhausted` instead of returning a refusal.
 
 ## Cost attribution

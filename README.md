@@ -91,6 +91,28 @@ with guard.run("triage-INC-4471") as run:
         run.record(decision, response.input_tokens, response.output_tokens)
 ```
 
+Or let the guard do the bookkeeping. `run.wrap(client)` returns a drop-in Anthropic client (sync
+or async) whose `messages.create` authorizes first, sends the model and `max_tokens` the guard
+chose, records the actual usage, and gives the reservation back if the call fails or is
+cancelled. A refusal raises `BudgetExhausted`:
+
+```python
+with guard.run("triage-INC-4471") as run:
+    client = run.wrap(anthropic.Anthropic())
+    try:
+        while True:
+            response = client.messages.create(model="claude-opus-5", max_tokens=1_200,
+                                              messages=conversation)
+            ...
+    except BudgetExhausted as stop:
+        log.warning("spend guard stopped the run: %s", stop)
+```
+
+Input tokens are estimated from the request size, erring high; pass
+`run.wrap(client, estimate_input_tokens=fn)` to use `count_tokens` or your own estimate.
+Streaming calls are not wrapped (usage is only known at the end of a stream); guard those with
+`authorize`/`record` by hand.
+
 Two calls per invocation. `authorize` reserves the estimate so a burst of concurrent calls
 cannot each read the same pre-burst total and all be admitted; `record` settles the
 reservation against actuals. If a call fails, use `run.abandon(decision)` — otherwise the

@@ -7,12 +7,13 @@ from .guard import BudgetExhausted, CallDecision, Run, SpendGuard
 from .ladder import DegradationLadder, Tier
 from .otel import ConsoleSink, ListSink, NullSink, OTelSink, SpanSink, build_span
 from .prices import ModelPrice, PriceTable, UnknownModel
+from .wrap import GuardedClient, estimate_input_tokens
 
 __version__ = "0.1.0"
 
 __all__ = [
     "Attribution", "Budget", "BudgetExhausted", "CallDecision", "ConsoleSink",
-    "DegradationLadder", "FakeClock", "Ledger", "ListSink", "ModelPrice", "NullSink",
+    "DegradationLadder", "FakeClock", "GuardedClient", "Ledger", "ListSink", "ModelPrice", "NullSink",
     "OTelSink", "PriceTable", "Run", "SpanSink", "SpendGuard", "Tier", "UnknownModel",
-    "build_span",
+    "build_span", "estimate_input_tokens",
 ]
